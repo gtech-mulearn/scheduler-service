@@ -22,8 +22,10 @@ interface FakeOptions {
   sendResult?: { success: boolean; error?: string };
   webhook?: string;
   milestoneCandidates?: Array<Record<string, unknown>>;
-  /** The IST day the bulk update last ran ('YYYY-MM-DD'); undefined when the row is missing. */
+  /** The run day the bulk update last committed ('YYYY-MM-DD'); undefined when the row is missing. */
   lastRunDay?: string;
+  /** What the database answers for CURDATE() ('YYYY-MM-DD' unless a test breaks it). */
+  runDay?: unknown;
   failBulkUpdate?: boolean;
 }
 
@@ -43,9 +45,15 @@ function setUp(options: FakeOptions = {}) {
   // The day-claim row, with transaction semantics: a claim made in an open transaction is undone
   // by its rollback.
   const claim = { day: options.lastRunDay, before: undefined as string | undefined, open: false };
+  // The parameters of every query that reads karma_activity_log, in order.
+  const activityParams: unknown[][] = [];
 
   const respond = (sql: string, params: unknown[] = []): unknown => {
     const s = sql.replace(/\s+/g, ' ').trim();
+    if (/FROM karma_activity_log/.test(s)) activityParams.push(params);
+    if (/^SELECT DATE_FORMAT\(CURDATE\(\), '%Y-%m-%d'\) AS day$/.test(s)) {
+      return [{ day: 'runDay' in options ? options.runDay : '2026-11-23' }];
+    }
     if (/FROM system_setting/.test(s)) {
       if (options.switchRows instanceof Error) throw options.switchRows;
       return options.switchRows ?? [{ value: 'true' }];
@@ -103,7 +111,7 @@ function setUp(options: FakeOptions = {}) {
       return { affectedRows: 1 };
     }
     if (/FROM user_lvl_link ull JOIN user u/.test(s)) {
-      return params[0] === 'GRIT_1' ? (options.milestoneCandidates ?? []) : [];
+      return params[2] === 'GRIT_1' ? (options.milestoneCandidates ?? []) : [];
     }
     if (
       /^INSERT INTO notification_log/.test(s) === false &&
@@ -176,6 +184,7 @@ function setUp(options: FakeOptions = {}) {
     notificationLog,
     levelDownAt,
     claim,
+    activityParams,
   };
 }
 
@@ -277,7 +286,7 @@ describe('the kill switch fails closed', () => {
   });
 });
 
-describe('once per IST day', () => {
+describe('once per run day', () => {
   const bulkUpdates = (events: string[]) =>
     events.filter((e) => e.startsWith('Q UPDATE user_lvl_link ull JOIN level')).length;
 
@@ -286,9 +295,11 @@ describe('once per IST day', () => {
 
     await service.processDailyGritMeter();
 
-    expect(events.slice(0, 7)).toEqual([
-      'START',
+    expect(events.slice(0, 8)).toEqual([
+      expect.stringMatching(/^Q SELECT DATE_FORMAT\(CURDATE/),
+      // The claim row is made before the transaction, so concurrent runs wait on its lock.
       expect.stringMatching(/^Q INSERT IGNORE INTO system_setting/),
+      'START',
       expect.stringMatching(/^Q UPDATE system_setting SET value/),
       expect.stringMatching(/^Q UPDATE user_lvl_link ull JOIN level/),
       expect.stringMatching(/^Q SELECT ull\.id, ull\.user_id/),
@@ -325,6 +336,34 @@ describe('once per IST day', () => {
     expect(await service.processDailyGritMeter()).toEqual({ processed: 0, levelDowns: 0 });
     expect(bulkUpdates(events)).toBe(0);
     expect(events).toContain('ROLLBACK');
+  });
+
+  it('counts the day before the run day in every query that reads activity', async () => {
+    const { service, activityParams } = setUp({ runDay: '2026-11-23', milestoneCandidates: [] });
+
+    await service.processDailyGritMeter();
+
+    // The +1, the level-down candidates, the -1 and the four milestone warnings.
+    expect(activityParams).toHaveLength(7);
+    for (const params of activityParams) expect(params.slice(0, 2)).toEqual(['2026-11-23', '2026-11-23']);
+  });
+
+  it('takes the day from the database, so a manual run late in the UTC evening counts nothing twice', async () => {
+    // 20:00 UTC is already 24 Nov in IST, but the database's day is still the 23rd: the morning's
+    // run counted that day's activity, and this run must not count it again.
+    jest.setSystemTime(new Date('2026-11-23T20:00:00Z'));
+    const { service, events } = setUp({ lastRunDay: '2026-11-23', runDay: '2026-11-23' });
+
+    expect(await service.processDailyGritMeter()).toEqual({ processed: 0, levelDowns: 0 });
+    expect(bulkUpdates(events)).toBe(0);
+  });
+
+  it.each([[undefined], [null], ['23/11/2026']])('changes nothing when the database day is %p', async (runDay) => {
+    const { service, events } = setUp({ runDay });
+
+    await expect(service.processDailyGritMeter()).rejects.toThrow('Unreadable run day');
+    expect(events).not.toContain('START');
+    expect(bulkUpdates(events)).toBe(0);
   });
 
   it('gives the day back when the bulk update fails, so the run can be retried', async () => {
