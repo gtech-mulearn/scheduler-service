@@ -1,6 +1,11 @@
 import { Logger } from '@nestjs/common';
 import axios from 'axios';
-import { GritMeterService, istDay, istDayStartUtc } from './grit-meter.service';
+import {
+  GritMeterService,
+  istDay,
+  istDayStartUtc,
+  LAST_RUN_KEY,
+} from './grit-meter.service';
 
 jest.mock('axios');
 
@@ -17,6 +22,11 @@ interface FakeOptions {
   sendResult?: { success: boolean; error?: string };
   webhook?: string;
   milestoneCandidates?: Array<Record<string, unknown>>;
+  /** The run day the bulk update last committed ('YYYY-MM-DD'); undefined when the row is missing. */
+  lastRunDay?: string;
+  /** What the database answers for CURDATE() ('YYYY-MM-DD' unless a test breaks it). */
+  runDay?: unknown;
+  failBulkUpdate?: boolean;
 }
 
 // The guarded level-down, as the service must write it: the four placeholders are, in order, the
@@ -32,17 +42,43 @@ function setUp(options: FakeOptions = {}) {
     status: string;
     error: unknown;
   }> = [];
+  // The day-claim row, with transaction semantics: a claim made in an open transaction is undone
+  // by its rollback.
+  const claim = { day: options.lastRunDay, before: undefined as string | undefined, open: false };
+  // The parameters of every query that reads karma_activity_log, in order.
+  const activityParams: unknown[][] = [];
 
   const respond = (sql: string, params: unknown[] = []): unknown => {
     const s = sql.replace(/\s+/g, ' ').trim();
+    if (/FROM karma_activity_log/.test(s)) activityParams.push(params);
+    if (/^SELECT DATE_FORMAT\(CURDATE\(\), '%Y-%m-%d'\) AS day$/.test(s)) {
+      return [{ day: 'runDay' in options ? options.runDay : '2026-11-23' }];
+    }
     if (/FROM system_setting/.test(s)) {
       if (options.switchRows instanceof Error) throw options.switchRows;
       return options.switchRows ?? [{ value: 'true' }];
     }
+    if (/^INSERT IGNORE INTO system_setting/.test(s)) {
+      if (params[0] !== LAST_RUN_KEY) throw new Error(`unexpected key ${String(params[0])}`);
+      if (claim.day !== undefined) return { affectedRows: 0 };
+      claim.day = '';
+      return { affectedRows: 1 };
+    }
+    if (/^UPDATE system_setting SET value = \?/.test(s)) {
+      const [day, key, guard] = params as [string, string, string];
+      if (key !== LAST_RUN_KEY || day !== guard) throw new Error(`unexpected claim: ${s}`);
+      if (claim.day === undefined || claim.day >= day) return { affectedRows: 0 };
+      claim.before = claim.day;
+      claim.open = true;
+      claim.day = day;
+      return { affectedRows: 1 };
+    }
     if (/^SELECT ull\.id, ull\.user_id, l\.level_order/.test(s))
       return options.candidates ?? [];
-    if (/^UPDATE user_lvl_link ull JOIN level l/.test(s))
+    if (/^UPDATE user_lvl_link ull JOIN level l/.test(s)) {
+      if (options.failBulkUpdate) throw new Error('bulk update failed');
       return { affectedRows: 0 };
+    }
     if (/^SELECT id, level_order, name FROM level/.test(s)) {
       return [5, 6, 7].map((order) => ({
         id: `lvl-${order}`,
@@ -75,7 +111,7 @@ function setUp(options: FakeOptions = {}) {
       return { affectedRows: 1 };
     }
     if (/FROM user_lvl_link ull JOIN user u/.test(s)) {
-      return params[0] === 'GRIT_1' ? (options.milestoneCandidates ?? []) : [];
+      return params[2] === 'GRIT_1' ? (options.milestoneCandidates ?? []) : [];
     }
     if (
       /^INSERT INTO notification_log/.test(s) === false &&
@@ -95,9 +131,16 @@ function setUp(options: FakeOptions = {}) {
     connect: jest.fn(async () => undefined),
     release: jest.fn(async () => undefined),
     startTransaction: jest.fn(async () => void events.push('START')),
-    commitTransaction: jest.fn(async () => void events.push('COMMIT')),
+    commitTransaction: jest.fn(async () => {
+      events.push('COMMIT');
+      claim.open = false;
+    }),
     rollbackTransaction: jest.fn(async () => {
       events.push('ROLLBACK');
+      if (claim.open) {
+        claim.day = claim.before;
+        claim.open = false;
+      }
       if (options.failRollback) throw new Error('rollback failed');
     }),
     query: jest.fn(async (sql: string, params?: unknown[]) => {
@@ -140,7 +183,22 @@ function setUp(options: FakeOptions = {}) {
     mailerService,
     notificationLog,
     levelDownAt,
+    claim,
+    activityParams,
   };
+}
+
+/**
+ * Where the transaction that lowers a learner starts. The run's first transaction claims the day
+ * and runs the bulk updates; each learner is lowered in a transaction of its own after it.
+ */
+function learnerStart(events: string[], from = 0): number {
+  return events.findIndex(
+    (event, i) =>
+      i >= from &&
+      event === 'START' &&
+      /^Q UPDATE user_lvl_link SET level_id/.test(events[i + 1] ?? ''),
+  );
 }
 
 const NOW = new Date('2026-11-23T00:00:00Z'); // 05:30 IST on 23 Nov, when the job runs
@@ -228,6 +286,97 @@ describe('the kill switch fails closed', () => {
   });
 });
 
+describe('once per run day', () => {
+  const bulkUpdates = (events: string[]) =>
+    events.filter((e) => e.startsWith('Q UPDATE user_lvl_link ull JOIN level')).length;
+
+  it('claims the day and runs the bulk updates in one transaction', async () => {
+    const { service, events, claim } = setUp();
+
+    await service.processDailyGritMeter();
+
+    expect(events.slice(0, 8)).toEqual([
+      expect.stringMatching(/^Q SELECT DATE_FORMAT\(CURDATE/),
+      // The claim row is made before the transaction, so concurrent runs wait on its lock.
+      expect.stringMatching(/^Q INSERT IGNORE INTO system_setting/),
+      'START',
+      expect.stringMatching(/^Q UPDATE system_setting SET value/),
+      expect.stringMatching(/^Q UPDATE user_lvl_link ull JOIN level/),
+      expect.stringMatching(/^Q SELECT ull\.id, ull\.user_id/),
+      expect.stringMatching(/^Q UPDATE user_lvl_link ull JOIN level/),
+      'COMMIT',
+    ]);
+    expect(claim.day).toBe('2026-11-23');
+  });
+
+  it('changes nothing on a second run the same IST day', async () => {
+    const { service, events, queryRunner } = setUp({ candidates: [learner] });
+
+    const first = await service.processDailyGritMeter();
+    const second = await service.processDailyGritMeter();
+
+    expect(first.levelDowns).toBe(1);
+    expect(second).toEqual({ processed: 0, levelDowns: 0 });
+    expect(bulkUpdates(events)).toBe(2); // the first run's +1 and -1 only
+    expect(queryRunner.release).toHaveBeenCalledTimes(2);
+  });
+
+  it('runs on the next IST day', async () => {
+    const { service, events, claim } = setUp({ lastRunDay: '2026-11-22' });
+
+    await service.processDailyGritMeter();
+
+    expect(bulkUpdates(events)).toBe(2);
+    expect(claim.day).toBe('2026-11-23');
+  });
+
+  it('skips a day that a run already claimed', async () => {
+    const { service, events } = setUp({ lastRunDay: '2026-11-23' });
+
+    expect(await service.processDailyGritMeter()).toEqual({ processed: 0, levelDowns: 0 });
+    expect(bulkUpdates(events)).toBe(0);
+    expect(events).toContain('ROLLBACK');
+  });
+
+  it('counts the day before the run day in every query that reads activity', async () => {
+    const { service, activityParams } = setUp({ runDay: '2026-11-23', milestoneCandidates: [] });
+
+    await service.processDailyGritMeter();
+
+    // The +1, the level-down candidates, the -1 and the four milestone warnings.
+    expect(activityParams).toHaveLength(7);
+    for (const params of activityParams) expect(params.slice(0, 2)).toEqual(['2026-11-23', '2026-11-23']);
+  });
+
+  it('takes the day from the database, so a manual run late in the UTC evening counts nothing twice', async () => {
+    // 20:00 UTC is already 24 Nov in IST, but the database's day is still the 23rd: the morning's
+    // run counted that day's activity, and this run must not count it again.
+    jest.setSystemTime(new Date('2026-11-23T20:00:00Z'));
+    const { service, events } = setUp({ lastRunDay: '2026-11-23', runDay: '2026-11-23' });
+
+    expect(await service.processDailyGritMeter()).toEqual({ processed: 0, levelDowns: 0 });
+    expect(bulkUpdates(events)).toBe(0);
+  });
+
+  it.each([[undefined], [null], ['23/11/2026']])('changes nothing when the database day is %p', async (runDay) => {
+    const { service, events } = setUp({ runDay });
+
+    await expect(service.processDailyGritMeter()).rejects.toThrow('Unreadable run day');
+    expect(events).not.toContain('START');
+    expect(bulkUpdates(events)).toBe(0);
+  });
+
+  it('gives the day back when the bulk update fails, so the run can be retried', async () => {
+    const { service, events, claim } = setUp({ lastRunDay: '2026-11-22', failBulkUpdate: true });
+
+    await expect(service.processDailyGritMeter()).rejects.toThrow('bulk update failed');
+
+    expect(events).toContain('ROLLBACK');
+    expect(events).not.toContain('COMMIT');
+    expect(claim.day).toBe('2026-11-22');
+  });
+});
+
 describe('lowering a learner', () => {
   it('updates the level and reserves the email log row in one transaction, and emails after the commit', async () => {
     const { service, events, notificationLog } = setUp({
@@ -237,7 +386,7 @@ describe('lowering a learner', () => {
     const result = await service.processDailyGritMeter();
 
     expect(result.levelDowns).toBe(1);
-    const learnerEvents = events.slice(events.indexOf('START'));
+    const learnerEvents = events.slice(learnerStart(events));
     expect(learnerEvents.slice(0, 5)).toEqual([
       'START',
       expect.stringMatching(/^Q UPDATE user_lvl_link SET level_id/),
@@ -246,7 +395,7 @@ describe('lowering a learner', () => {
       'COMMIT',
     ]);
     expect(events.indexOf('MAIL user-1@example.test')).toBeGreaterThan(
-      events.indexOf('COMMIT'),
+      events.indexOf('COMMIT', learnerStart(events)),
     );
     expect(notificationLog).toEqual([
       { dedupe: 'LEVEL_DOWN:user-1:2026-11-23', status: 'sent', error: null },
@@ -292,8 +441,9 @@ describe('lowering a learner', () => {
     const result = await service.processDailyGritMeter();
 
     expect(result.levelDowns).toBe(0);
-    expect(events).toContain('ROLLBACK');
-    expect(events).not.toContain('COMMIT');
+    const learnerEvents = events.slice(learnerStart(events));
+    expect(learnerEvents).toContain('ROLLBACK');
+    expect(learnerEvents).not.toContain('COMMIT');
     expect(mailerService.sendMail).not.toHaveBeenCalled();
     expect(axios.post).not.toHaveBeenCalled();
     expect(errorSpy).toHaveBeenCalled();
@@ -307,9 +457,10 @@ describe('lowering a learner', () => {
 
     await service.processDailyGritMeter();
 
-    expect(events).toContain('COMMIT');
+    const learnerCommit = events.indexOf('COMMIT', learnerStart(events));
+    expect(learnerCommit).toBeGreaterThan(-1);
     expect(events).toContain('WEBHOOK');
-    expect(events.indexOf('WEBHOOK')).toBeGreaterThan(events.indexOf('COMMIT'));
+    expect(events.indexOf('WEBHOOK')).toBeGreaterThan(learnerCommit);
   });
 
   it('records and logs a failed send', async () => {
@@ -339,9 +490,10 @@ describe('robustness', () => {
 
     await service.processDailyGritMeter();
 
-    const secondStart = events.lastIndexOf('START');
+    const firstStart = learnerStart(events);
+    const secondStart = learnerStart(events, firstStart + 1);
     expect(events.indexOf('MAIL user-1@example.test')).toBeGreaterThan(
-      events.indexOf('COMMIT'),
+      events.indexOf('COMMIT', firstStart),
     );
     expect(events.indexOf('MAIL user-1@example.test')).toBeLessThan(
       secondStart,
@@ -359,7 +511,8 @@ describe('robustness', () => {
       'rollback failed',
     );
 
-    expect(queryRunner.startTransaction).toHaveBeenCalledTimes(1);
+    // The day's transaction, then the first learner's; the second learner's never starts.
+    expect(queryRunner.startTransaction).toHaveBeenCalledTimes(2);
     expect(mailerService.sendMail).not.toHaveBeenCalled();
     expect(queryRunner.release).toHaveBeenCalled();
   });

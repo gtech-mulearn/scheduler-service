@@ -12,6 +12,22 @@ import {
 
 const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
 
+/**
+ * The system_setting row holding the run day of the last bulk grit update that committed,
+ * 'YYYY-MM-DD'. The run day is the database's CURDATE(), read once per run; the run counts the
+ * activity of the day before it. Claimed in the same transaction as the bulk +1/-1, so a second
+ * run on one run day (the cron twice, or POST /grit-meter/process at any hour) changes nothing,
+ * and a run that failed before its commit can be run again.
+ */
+export const LAST_RUN_KEY = 'grit_meter_last_run_day';
+
+/** Learners with karma on the day before the run day. Its two placeholders are the run day. */
+const ACTIVE_LEARNERS = `
+          SELECT DISTINCT user_id
+          FROM karma_activity_log
+          WHERE created_at >= DATE_SUB(CAST(? AS DATE), INTERVAL 1 DAY)
+            AND created_at < CAST(? AS DATE)`;
+
 /** A UTC instant as MySQL DATETIME text: 'YYYY-MM-DD HH:MM:SS'. */
 function toSqlUtc(date: Date): string {
   return date.toISOString().slice(0, 19).replace('T', ' ');
@@ -41,6 +57,16 @@ interface LevelDownUserRecord {
   fullName: string;
   /** The notification_log row reserved for this level-down's email. */
   dedupeKey: string;
+}
+
+type LevelDownCandidate = { id: string; user_id: string; level_order: number };
+
+/** What the day's transaction returns: the bulk UPDATE results and the learners to lower. */
+interface BulkResult {
+  /** Learners raised (+1) and lowered (-1) by the bulk updates. */
+  raised: number;
+  decremented: number;
+  levelDownCandidates: LevelDownCandidate[];
 }
 
 /** Rows changed by an UPDATE (mysql2's result header, which TypeORM returns as-is). */
@@ -95,58 +121,34 @@ export class GritMeterService implements OnModuleInit, OnModuleDestroy {
 
     try {
       const webhookUrl = this.configService.get<string>('DISCORD_WEBHOOK_LINK');
+      // One day for the claim and every query that counts activity, so they can't disagree, even
+      // when a run crosses midnight.
+      const day = await this.runDay(queryRunner);
+      // The claim row exists before the transaction, so two concurrent runs queue on its row lock
+      // instead of deadlocking on the insert.
+      await queryRunner.query(
+        `INSERT IGNORE INTO system_setting (\`key\`, value, updated_at, created_at) VALUES (?, '', NOW(), NOW())`,
+        [LAST_RUN_KEY],
+      );
 
-      // 1. Bulk increment grit (+1, max 100) for active Level 5+ users
-      const activeUpdateResult = await queryRunner.query(`
-        UPDATE user_lvl_link ull
-        JOIN level l ON ull.level_id = l.id
-        JOIN (
-          SELECT DISTINCT user_id
-          FROM karma_activity_log
-          WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
-            AND created_at < CURDATE()
-        ) active ON ull.user_id = active.user_id
-        SET ull.grit = LEAST(100, COALESCE(ull.grit, 50) + 1),
-            ull.updated_at = NOW()
-        WHERE l.level_order >= 5
-      `);
-
-      // 2. Identify Level 5+ inactive users whose grit is <= 1 (they hit 0 after today's -1 decrement)
-      const levelDownCandidates: Array<{
-        id: string;
-        user_id: string;
-        level_order: number;
-      }> = await queryRunner.query(`
-        SELECT ull.id, ull.user_id, l.level_order
-        FROM user_lvl_link ull
-        JOIN level l ON ull.level_id = l.id
-        LEFT JOIN (
-          SELECT DISTINCT user_id
-          FROM karma_activity_log
-          WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
-            AND created_at < CURDATE()
-        ) active ON ull.user_id = active.user_id
-        WHERE l.level_order >= 5
-          AND active.user_id IS NULL
-          AND COALESCE(ull.grit, 50) <= 1
-      `);
-
-      // 3. Bulk decrement grit (-1) for remaining inactive Level 5+ users (whose grit > 1)
-      const inactiveUpdateResult = await queryRunner.query(`
-        UPDATE user_lvl_link ull
-        JOIN level l ON ull.level_id = l.id
-        LEFT JOIN (
-          SELECT DISTINCT user_id
-          FROM karma_activity_log
-          WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
-            AND created_at < CURDATE()
-        ) active ON ull.user_id = active.user_id
-        SET ull.grit = ull.grit - 1,
-            ull.updated_at = NOW()
-        WHERE l.level_order >= 5
-          AND active.user_id IS NULL
-          AND COALESCE(ull.grit, 50) > 1
-      `);
+      // The day's claim and the bulk +1/-1 commit together: once per run day, all or nothing.
+      // A second run skips everything after it too: the level-down candidates are the learners at
+      // grit <= 1 before the decrement, which can't be recomputed once it has committed.
+      await queryRunner.startTransaction();
+      let bulk: BulkResult;
+      try {
+        if (!(await this.claimDay(queryRunner, day))) {
+          await queryRunner.rollbackTransaction();
+          this.logger.log(`Daily Grit Meter already ran for ${day}; skipped.`);
+          return { processed: 0, levelDowns: 0 };
+        }
+        bulk = await this.runBulkUpdates(queryRunner, day);
+        await queryRunner.commitTransaction();
+      } catch (err) {
+        await queryRunner.rollbackTransaction();
+        throw err;
+      }
+      const { raised, decremented, levelDownCandidates } = bulk;
 
       // Cache all levels to avoid querying level table per user
       const levels: Array<{ id: string; level_order: number; name: string }> = await queryRunner.query(
@@ -194,18 +196,14 @@ export class GritMeterService implements OnModuleInit, OnModuleDestroy {
         }
       }
 
-      const activeCount = activeUpdateResult?.affectedRows ?? activeUpdateResult?.info ?? 0;
-      const inactiveCount = inactiveUpdateResult?.affectedRows ?? inactiveUpdateResult?.info ?? 0;
-      processedCount = (typeof activeCount === 'number' ? activeCount : 0) +
-                       (typeof inactiveCount === 'number' ? inactiveCount : 0) +
-                       levelDownCandidates.length;
+      processedCount = raised + decremented + levelDownCandidates.length;
 
       this.logger.log(
         `Daily Grit Meter processing complete. Processed: ${processedCount}, Level Downs: ${levelDownCount}`,
       );
 
       // 4. Milestone warning emails (each level-down's email went out after its own commit).
-      await this.processGritNotifications(queryRunner);
+      await this.processGritNotifications(queryRunner, day);
     } catch (err) {
       this.logger.error('Failed processing daily grit meter', err);
       throw err;
@@ -216,11 +214,84 @@ export class GritMeterService implements OnModuleInit, OnModuleDestroy {
     return { processed: processedCount, levelDowns: levelDownCount };
   }
 
+  /** The run day: the database's CURDATE(), as 'YYYY-MM-DD'. */
+  private async runDay(queryRunner: QueryRunner): Promise<string> {
+    const rows: unknown = await queryRunner.query(
+      `SELECT DATE_FORMAT(CURDATE(), '%Y-%m-%d') AS day`,
+    );
+    const day = Array.isArray(rows) ? (rows[0] as { day?: unknown } | undefined)?.day : undefined;
+    if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+      throw new Error(`Unreadable run day from the database: ${String(day)}`);
+    }
+    return day;
+  }
+
+  /**
+   * Claims the run day, inside the caller's transaction. True when this run holds the claim; false
+   * when a run for `day` already committed. The UPDATE locks the row, so a concurrent run waits
+   * for this one's commit and then finds the day taken.
+   */
+  private async claimDay(queryRunner: QueryRunner, day: string): Promise<boolean> {
+    const result: unknown = await queryRunner.query(
+      `UPDATE system_setting SET value = ?, updated_at = NOW() WHERE \`key\` = ? AND value < ?`,
+      [day, LAST_RUN_KEY, day],
+    );
+    return affectedRows(result) === 1;
+  }
+
+  /** The bulk +1/-1 and the level-down candidates for `day`, run inside the day's transaction. */
+  private async runBulkUpdates(queryRunner: QueryRunner, day: string): Promise<BulkResult> {
+      // 1. Bulk increment grit (+1, max 100) for active Level 5+ users
+      const activeUpdateResult: unknown = await queryRunner.query(`
+        UPDATE user_lvl_link ull
+        JOIN level l ON ull.level_id = l.id
+        JOIN (
+${ACTIVE_LEARNERS}
+        ) active ON ull.user_id = active.user_id
+        SET ull.grit = LEAST(100, COALESCE(ull.grit, 50) + 1),
+            ull.updated_at = NOW()
+        WHERE l.level_order >= 5
+      `, [day, day]);
+
+      // 2. Identify Level 5+ inactive users whose grit is <= 1 (they hit 0 after today's -1 decrement)
+      const levelDownCandidates: LevelDownCandidate[] = await queryRunner.query(`
+        SELECT ull.id, ull.user_id, l.level_order
+        FROM user_lvl_link ull
+        JOIN level l ON ull.level_id = l.id
+        LEFT JOIN (
+${ACTIVE_LEARNERS}
+        ) active ON ull.user_id = active.user_id
+        WHERE l.level_order >= 5
+          AND active.user_id IS NULL
+          AND COALESCE(ull.grit, 50) <= 1
+      `, [day, day]);
+
+      // 3. Bulk decrement grit (-1) for remaining inactive Level 5+ users (whose grit > 1)
+      const inactiveUpdateResult: unknown = await queryRunner.query(`
+        UPDATE user_lvl_link ull
+        JOIN level l ON ull.level_id = l.id
+        LEFT JOIN (
+${ACTIVE_LEARNERS}
+        ) active ON ull.user_id = active.user_id
+        SET ull.grit = ull.grit - 1,
+            ull.updated_at = NOW()
+        WHERE l.level_order >= 5
+          AND active.user_id IS NULL
+          AND COALESCE(ull.grit, 50) > 1
+      `, [day, day]);
+
+      return {
+        raised: affectedRows(activeUpdateResult),
+        decremented: affectedRows(inactiveUpdateResult),
+        levelDownCandidates,
+      };
+  }
+
   /**
    * Dispatches Grit Warning Milestone emails (50, 20, 5, 1).
    * Prevents duplicates using notification_log dedupe keys.
    */
-  private async processGritNotifications(queryRunner: QueryRunner): Promise<void> {
+  private async processGritNotifications(queryRunner: QueryRunner, day: string): Promise<void> {
     try {
       // Dispatch Milestone Warning emails (1, 5, 20, 50)
       const milestones = [
@@ -231,7 +302,7 @@ export class GritMeterService implements OnModuleInit, OnModuleDestroy {
       ];
 
       for (const m of milestones) {
-        await this.sendMilestoneWarnings(queryRunner, m);
+        await this.sendMilestoneWarnings(queryRunner, m, day);
       }
     } catch (err: any) {
       this.logger.error(`Error processing grit email notifications: ${err.message}`, err.stack);
@@ -357,6 +428,7 @@ export class GritMeterService implements OnModuleInit, OnModuleDestroy {
   private async sendMilestoneWarnings(
     queryRunner: QueryRunner,
     m: { milestone: number; type: string; min: number; max: number },
+    day: string,
   ): Promise<void> {
     try {
       const candidates: Array<{
@@ -381,10 +453,7 @@ export class GritMeterService implements OnModuleInit, OnModuleDestroy {
         JOIN user u ON ull.user_id = u.id
         JOIN level l ON ull.level_id = l.id
         LEFT JOIN (
-          SELECT DISTINCT user_id
-          FROM karma_activity_log
-          WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
-            AND created_at < CURDATE()
+${ACTIVE_LEARNERS}
         ) active ON ull.user_id = active.user_id
         LEFT JOIN notification_log nl
           ON nl.user_id = ull.user_id
@@ -396,7 +465,7 @@ export class GritMeterService implements OnModuleInit, OnModuleDestroy {
           AND u.email IS NOT NULL AND u.email != ''
         LIMIT 500
         `,
-        [m.type, m.min, m.max],
+        [day, day, m.type, m.min, m.max],
       );
 
       if (!candidates || candidates.length === 0) {
