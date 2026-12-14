@@ -12,6 +12,13 @@ import {
 
 const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
 
+/**
+ * The system_setting row holding the last IST day the bulk grit update ran, 'YYYY-MM-DD'.
+ * Claimed in the same transaction as the bulk +1/-1, so a second run on one IST day (the cron
+ * twice, or POST /grit-meter/process) changes nothing, and a failed run can be run again.
+ */
+export const LAST_RUN_KEY = 'grit_meter_last_run_ist_day';
+
 /** A UTC instant as MySQL DATETIME text: 'YYYY-MM-DD HH:MM:SS'. */
 function toSqlUtc(date: Date): string {
   return date.toISOString().slice(0, 19).replace('T', ' ');
@@ -41,6 +48,16 @@ interface LevelDownUserRecord {
   fullName: string;
   /** The notification_log row reserved for this level-down's email. */
   dedupeKey: string;
+}
+
+type LevelDownCandidate = { id: string; user_id: string; level_order: number };
+
+/** What the day's transaction returns: the bulk UPDATE results and the learners to lower. */
+interface BulkResult {
+  /** Learners raised (+1) and lowered (-1) by the bulk updates. */
+  raised: number;
+  decremented: number;
+  levelDownCandidates: LevelDownCandidate[];
 }
 
 /** Rows changed by an UPDATE (mysql2's result header, which TypeORM returns as-is). */
@@ -95,58 +112,24 @@ export class GritMeterService implements OnModuleInit, OnModuleDestroy {
 
     try {
       const webhookUrl = this.configService.get<string>('DISCORD_WEBHOOK_LINK');
+      const day = istDay(new Date());
 
-      // 1. Bulk increment grit (+1, max 100) for active Level 5+ users
-      const activeUpdateResult = await queryRunner.query(`
-        UPDATE user_lvl_link ull
-        JOIN level l ON ull.level_id = l.id
-        JOIN (
-          SELECT DISTINCT user_id
-          FROM karma_activity_log
-          WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
-            AND created_at < CURDATE()
-        ) active ON ull.user_id = active.user_id
-        SET ull.grit = LEAST(100, COALESCE(ull.grit, 50) + 1),
-            ull.updated_at = NOW()
-        WHERE l.level_order >= 5
-      `);
-
-      // 2. Identify Level 5+ inactive users whose grit is <= 1 (they hit 0 after today's -1 decrement)
-      const levelDownCandidates: Array<{
-        id: string;
-        user_id: string;
-        level_order: number;
-      }> = await queryRunner.query(`
-        SELECT ull.id, ull.user_id, l.level_order
-        FROM user_lvl_link ull
-        JOIN level l ON ull.level_id = l.id
-        LEFT JOIN (
-          SELECT DISTINCT user_id
-          FROM karma_activity_log
-          WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
-            AND created_at < CURDATE()
-        ) active ON ull.user_id = active.user_id
-        WHERE l.level_order >= 5
-          AND active.user_id IS NULL
-          AND COALESCE(ull.grit, 50) <= 1
-      `);
-
-      // 3. Bulk decrement grit (-1) for remaining inactive Level 5+ users (whose grit > 1)
-      const inactiveUpdateResult = await queryRunner.query(`
-        UPDATE user_lvl_link ull
-        JOIN level l ON ull.level_id = l.id
-        LEFT JOIN (
-          SELECT DISTINCT user_id
-          FROM karma_activity_log
-          WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
-            AND created_at < CURDATE()
-        ) active ON ull.user_id = active.user_id
-        SET ull.grit = ull.grit - 1,
-            ull.updated_at = NOW()
-        WHERE l.level_order >= 5
-          AND active.user_id IS NULL
-          AND COALESCE(ull.grit, 50) > 1
-      `);
+      // The day's claim and the bulk +1/-1 commit together: once per IST day, all or nothing.
+      await queryRunner.startTransaction();
+      let bulk: BulkResult;
+      try {
+        if (!(await this.claimDay(queryRunner, day))) {
+          await queryRunner.rollbackTransaction();
+          this.logger.log(`Daily Grit Meter already ran for ${day} (IST); skipped.`);
+          return { processed: 0, levelDowns: 0 };
+        }
+        bulk = await this.runBulkUpdates(queryRunner);
+        await queryRunner.commitTransaction();
+      } catch (err) {
+        await queryRunner.rollbackTransaction();
+        throw err;
+      }
+      const { raised, decremented, levelDownCandidates } = bulk;
 
       // Cache all levels to avoid querying level table per user
       const levels: Array<{ id: string; level_order: number; name: string }> = await queryRunner.query(
@@ -194,11 +177,7 @@ export class GritMeterService implements OnModuleInit, OnModuleDestroy {
         }
       }
 
-      const activeCount = activeUpdateResult?.affectedRows ?? activeUpdateResult?.info ?? 0;
-      const inactiveCount = inactiveUpdateResult?.affectedRows ?? inactiveUpdateResult?.info ?? 0;
-      processedCount = (typeof activeCount === 'number' ? activeCount : 0) +
-                       (typeof inactiveCount === 'number' ? inactiveCount : 0) +
-                       levelDownCandidates.length;
+      processedCount = raised + decremented + levelDownCandidates.length;
 
       this.logger.log(
         `Daily Grit Meter processing complete. Processed: ${processedCount}, Level Downs: ${levelDownCount}`,
@@ -214,6 +193,80 @@ export class GritMeterService implements OnModuleInit, OnModuleDestroy {
     }
 
     return { processed: processedCount, levelDowns: levelDownCount };
+  }
+
+  /**
+   * Claims today's bulk run, inside the caller's transaction. True when this run holds the claim;
+   * false when a run for `day` (IST, 'YYYY-MM-DD') already committed. The UPDATE locks the row, so
+   * a concurrent run waits for this one's commit and then finds the day taken.
+   */
+  private async claimDay(queryRunner: QueryRunner, day: string): Promise<boolean> {
+    await queryRunner.query(
+      `INSERT IGNORE INTO system_setting (\`key\`, value, updated_at, created_at) VALUES (?, '', NOW(), NOW())`,
+      [LAST_RUN_KEY],
+    );
+    const result = await queryRunner.query(
+      `UPDATE system_setting SET value = ?, updated_at = NOW() WHERE \`key\` = ? AND value < ?`,
+      [day, LAST_RUN_KEY, day],
+    );
+    return affectedRows(result) === 1;
+  }
+
+  /** The bulk +1/-1 and the level-down candidates, run inside the day's transaction. */
+  private async runBulkUpdates(queryRunner: QueryRunner): Promise<BulkResult> {
+      // 1. Bulk increment grit (+1, max 100) for active Level 5+ users
+      const activeUpdateResult: unknown = await queryRunner.query(`
+        UPDATE user_lvl_link ull
+        JOIN level l ON ull.level_id = l.id
+        JOIN (
+          SELECT DISTINCT user_id
+          FROM karma_activity_log
+          WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
+            AND created_at < CURDATE()
+        ) active ON ull.user_id = active.user_id
+        SET ull.grit = LEAST(100, COALESCE(ull.grit, 50) + 1),
+            ull.updated_at = NOW()
+        WHERE l.level_order >= 5
+      `);
+
+      // 2. Identify Level 5+ inactive users whose grit is <= 1 (they hit 0 after today's -1 decrement)
+      const levelDownCandidates: LevelDownCandidate[] = await queryRunner.query(`
+        SELECT ull.id, ull.user_id, l.level_order
+        FROM user_lvl_link ull
+        JOIN level l ON ull.level_id = l.id
+        LEFT JOIN (
+          SELECT DISTINCT user_id
+          FROM karma_activity_log
+          WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
+            AND created_at < CURDATE()
+        ) active ON ull.user_id = active.user_id
+        WHERE l.level_order >= 5
+          AND active.user_id IS NULL
+          AND COALESCE(ull.grit, 50) <= 1
+      `);
+
+      // 3. Bulk decrement grit (-1) for remaining inactive Level 5+ users (whose grit > 1)
+      const inactiveUpdateResult: unknown = await queryRunner.query(`
+        UPDATE user_lvl_link ull
+        JOIN level l ON ull.level_id = l.id
+        LEFT JOIN (
+          SELECT DISTINCT user_id
+          FROM karma_activity_log
+          WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
+            AND created_at < CURDATE()
+        ) active ON ull.user_id = active.user_id
+        SET ull.grit = ull.grit - 1,
+            ull.updated_at = NOW()
+        WHERE l.level_order >= 5
+          AND active.user_id IS NULL
+          AND COALESCE(ull.grit, 50) > 1
+      `);
+
+      return {
+        raised: affectedRows(activeUpdateResult),
+        decremented: affectedRows(inactiveUpdateResult),
+        levelDownCandidates,
+      };
   }
 
   /**
